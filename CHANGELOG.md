@@ -1,5 +1,14 @@
 # Changelog
 
+## [4.2.8](https://github.com/OctopusDeploy/create-release-action/compare/v4.2.7...v4.2.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **deps:** bump follow-redirects from 1.16.1 to 1.16.2 ([#754](https://github.com/OctopusDeploy/create-release-action/issues/754)) ([58c0756](https://github.com/OctopusDeploy/create-release-action/commit/58c075662d23288b1a5f09da88156a8b98d6f693))
+* **deps:** bump minimatch, @typescript-eslint/eslint-plugin, @typescript-eslint/parser, typescript-eslint and @typescript-eslint/utils ([#756](https://github.com/OctopusDeploy/create-release-action/issues/756)) ([640bdb6](https://github.com/OctopusDeploy/create-release-action/commit/640bdb6f2adc80b51a2da75428183de07feb3ca0))
+* **deps:** update dependency @actions/core to v3.0.1 ([#679](https://github.com/OctopusDeploy/create-release-action/issues/679)) ([7da939d](https://github.com/OctopusDeploy/create-release-action/commit/7da939d0831284ca0f7ce6f052831680e97e6794))
+
 ## [4.2.7](https://github.com/OctopusDeploy/create-release-action/compare/v4.2.6...v4.2.7) (2026-10-26)
 
 
