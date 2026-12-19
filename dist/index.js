@@ -23608,19 +23608,22 @@ var require_commonjs2 = __commonJS({
   "node_modules/brace-expansion/dist/commonjs/index.js"(exports2) {
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
-    exports2.EXPANSION_MAX_REWRITES = exports2.EXPANSION_MAX_DEPTH = exports2.EXPANSION_MAX_LENGTH = exports2.EXPANSION_MAX = void 0;
+    exports2.EXPANSION_MAX_STEPS = exports2.EXPANSION_MAX_REWRITES = exports2.EXPANSION_MAX_DEPTH = exports2.EXPANSION_MAX_LENGTH = exports2.EXPANSION_MAX = void 0;
     exports2.expand = expand;
+    exports2.default = expand;
     var balanced_match_1 = require_commonjs();
-    var escSlash = "\0SLASH" + Math.random() + "\0";
-    var escOpen = "\0OPEN" + Math.random() + "\0";
-    var escClose = "\0CLOSE" + Math.random() + "\0";
-    var escComma = "\0COMMA" + Math.random() + "\0";
-    var escPeriod = "\0PERIOD" + Math.random() + "\0";
+    var escSlash = "\0SLASH" + Math.random().toFixed(16) + "";
+    var escOpen = "\0OPEN" + Math.random().toFixed(16) + "";
+    var escClose = "\0CLOSE" + Math.random().toFixed(16) + "";
+    var escComma = "\0COMMA" + Math.random().toFixed(16) + "";
+    var escPeriod = "\0PERIOD" + Math.random().toFixed(16) + "";
+    var escRewrittenClose = "\0RCLOS" + Math.random().toFixed(16) + "";
     var escSlashPattern = new RegExp(escSlash, "g");
     var escOpenPattern = new RegExp(escOpen, "g");
     var escClosePattern = new RegExp(escClose, "g");
     var escCommaPattern = new RegExp(escComma, "g");
     var escPeriodPattern = new RegExp(escPeriod, "g");
+    var escRewrittenClosePattern = new RegExp(escRewrittenClose, "g");
     var slashPattern = /\\\\/g;
     var openPattern = /\\{/g;
     var closePattern = /\\}/g;
@@ -23630,25 +23633,181 @@ var require_commonjs2 = __commonJS({
     exports2.EXPANSION_MAX_LENGTH = 4e6;
     exports2.EXPANSION_MAX_DEPTH = 1e3;
     exports2.EXPANSION_MAX_REWRITES = 1e3;
+    exports2.EXPANSION_MAX_STEPS = 2e7;
+    var CALL_STEPS = 16;
     function numeric(str) {
       return !isNaN(str) ? parseInt(str, 10) : str.charCodeAt(0);
     }
     function escapeBraces(str) {
+      if (str.indexOf("\\") === -1) {
+        return str;
+      }
       return str.replace(slashPattern, escSlash).replace(openPattern, escOpen).replace(closePattern, escClose).replace(commaPattern, escComma).replace(periodPattern, escPeriod);
     }
     function unescapeBraces(str) {
-      return str.replace(escSlashPattern, "\\").replace(escOpenPattern, "{").replace(escClosePattern, "}").replace(escCommaPattern, ",").replace(escPeriodPattern, ".");
+      if (str.indexOf("\0") === -1) {
+        return str;
+      }
+      return str.replace(escSlashPattern, "\\").replace(escOpenPattern, "{").replace(escClosePattern, "}").replace(escRewrittenClosePattern, "}").replace(escCommaPattern, ",").replace(escPeriodPattern, ".");
     }
     function pushAll(target, items) {
       for (let i = 0; i < items.length; i++) {
         target.push(items[i]);
       }
     }
-    function parseCommaParts(str) {
+    function unescapedLength(str, budget) {
+      return budget.escaped || budget.rewrote ? unescapeBraces(str).length : str.length;
+    }
+    function balancedWithBudget(str, masked, budget) {
+      if (budget.remaining < 0) {
+        return void 0;
+      }
+      const r = (0, balanced_match_1.range)("{", "}", masked);
+      const unmatched = r !== void 0 && masked.indexOf("{") < r[0];
+      budget.remaining -= r && !unmatched ? r[1] + 1 : str.length;
+      if (!r || budget.remaining < 0) {
+        return void 0;
+      }
+      return {
+        end: r[1],
+        pre: str.slice(0, r[0]),
+        body: str.slice(r[0] + 1, r[1]),
+        post: str.slice(r[1] + 1),
+        unmatched
+      };
+    }
+    function maskUnmatchedOpens(masked, budget) {
+      budget.remaining -= masked.length;
+      const open2 = [];
+      for (let i = 0; i < masked.length; i++) {
+        const c = masked.charCodeAt(i);
+        if (c === 123) {
+          open2.push(i);
+        } else if (c === 125 && open2.length) {
+          open2.pop();
+        }
+      }
+      let out = "";
+      let last = 0;
+      for (let i = 0; i < open2.length; i++) {
+        const at = open2[i];
+        out += masked.slice(last, at) + "\0";
+        last = at + 1;
+      }
+      return out + masked.slice(last);
+    }
+    function commaSetFollows(str, budget) {
+      budget.remaining -= str.length;
+      if (budget.remaining < 0) {
+        return false;
+      }
+      let close = false;
+      for (let i = str.length - 1; i >= 0; i--) {
+        const c = str.charCodeAt(i);
+        if (c === 125) {
+          close = true;
+        } else if (c === 10 || c === 13 || c === 8232 || c === 8233) {
+          close = false;
+        } else if (c === 44 && close && str.charCodeAt(i + 1) !== 44) {
+          return true;
+        }
+      }
+      return false;
+    }
+    var numericSequencePattern = /^[-+]?\d+\.\.[-+]?\d+(?:\.\.[-+]?\d+)?$/;
+    var alphaSequencePattern = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[-+]?\d+)?$/;
+    function scanLiteralBody(body, maxInnerDepth, budget) {
+      if (body.indexOf("..") === -1) {
+        return "none";
+      }
+      budget.remaining -= body.length;
+      if (budget.remaining < 0) {
+        return "none";
+      }
+      const frames = [];
+      let hasNested = false;
+      for (let i = 0; i < body.length; i++) {
+        const c = body.charCodeAt(i);
+        if (c === 123) {
+          const top = frames[frames.length - 1];
+          if (top) {
+            top.hasChild = true;
+          }
+          frames.push({
+            start: i,
+            dollar: i > 0 && body.charCodeAt(i - 1) === 36,
+            hasChild: false,
+            hasSeqDots: false,
+            hasValid: false
+          });
+        } else if (c === 125) {
+          const frame = frames.pop();
+          if (!frame) {
+            continue;
+          }
+          const frameDepth = frames.length + 1;
+          let expands = false;
+          if (!frame.dollar) {
+            if (frame.hasChild) {
+              expands = !frame.hasSeqDots && frame.hasValid;
+            } else if (frame.hasSeqDots && frameDepth <= maxInnerDepth) {
+              const inner = body.slice(frame.start + 1, i);
+              expands = numericSequencePattern.test(inner) || alphaSequencePattern.test(inner);
+            }
+          }
+          if (expands) {
+            const parent = frames[frames.length - 1];
+            if (parent) {
+              parent.hasValid = true;
+            } else {
+              hasNested = true;
+            }
+          }
+        } else if (c === 46 && body.charCodeAt(i + 1) === 46) {
+          const top = frames[frames.length - 1];
+          if (!top) {
+            if (i + 2 < body.length && !body.startsWith(escRewrittenClose, i + 2)) {
+              return "topLevelSeq";
+            }
+          } else if (body.charCodeAt(i + 2) !== 125 && !body.startsWith(escRewrittenClose, i + 2)) {
+            top.hasSeqDots = true;
+          }
+        }
+      }
+      return hasNested ? "nestedSeq" : "none";
+    }
+    function runsPast(str, budget) {
+      const limit = Math.min(str.length, budget.remaining + 1);
+      let depth = 0;
+      let separated = false;
+      for (let i = 0; i < limit; i++) {
+        const c = str.charCodeAt(i);
+        if (c === 123) {
+          depth++;
+        } else if (c === 125) {
+          if (depth > 0) {
+            depth--;
+          } else if (separated) {
+            budget.remaining -= i + 1;
+            return i;
+          }
+        } else if (depth === 0) {
+          if (c === 44 || c === 46 && str.charCodeAt(i + 1) === 46 && str.charCodeAt(i + 2) !== 125 && !str.startsWith(escRewrittenClose, i + 2)) {
+            separated = true;
+          }
+        }
+      }
+      budget.remaining -= str.length;
+      return -1;
+    }
+    function parseCommaParts(str, budget) {
       const parts = [];
       let carry = "";
       for (; ; ) {
-        const m = (0, balanced_match_1.balanced)("{", "}", str);
+        const m = balancedWithBudget(str, str, budget);
+        if (budget.remaining < 0) {
+          return void 0;
+        }
         if (!m) {
           const tail = str.split(",");
           tail[0] = carry + tail[0];
@@ -23668,15 +23827,32 @@ var require_commonjs2 = __commonJS({
         str = post;
       }
     }
+    function bound(value, fallback) {
+      return value === void 0 || isNaN(value) ? fallback : value;
+    }
     function expand(str, options = {}) {
       if (!str) {
         return [];
       }
-      const { max = exports2.EXPANSION_MAX, maxLength = exports2.EXPANSION_MAX_LENGTH, maxDepth = exports2.EXPANSION_MAX_DEPTH, maxRewrites = exports2.EXPANSION_MAX_REWRITES } = options;
+      const max = bound(options.max, exports2.EXPANSION_MAX);
+      const maxLength = bound(options.maxLength, exports2.EXPANSION_MAX_LENGTH);
+      const maxDepth = bound(options.maxDepth, exports2.EXPANSION_MAX_DEPTH);
+      const maxRewrites = bound(options.maxRewrites, exports2.EXPANSION_MAX_REWRITES);
+      const maxSteps = bound(options.maxSteps, exports2.EXPANSION_MAX_STEPS);
       if (str.slice(0, 2) === "{}") {
         str = "\\{\\}" + str.slice(2);
       }
-      return expand_(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, true).map(unescapeBraces);
+      const escaped = escapeBraces(str);
+      const budget = {
+        remaining: maxSteps,
+        rewrote: false,
+        escaped: escaped !== str
+      };
+      const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
+      if (escaped === str && !budget.rewrote) {
+        return out;
+      }
+      return out.map(unescapeBraces);
     }
     function embrace(str) {
       return "{" + str + "}";
@@ -23690,25 +23866,43 @@ var require_commonjs2 = __commonJS({
     function gte(i, y) {
       return i >= y;
     }
-    function combine(acc, pre, values, max, maxLength, dropEmpties) {
+    function combine(acc, accLengths, pre, values, max, maxLength, dropEmpties, budget, lengths = []) {
       const out = [];
       let length = 0;
-      for (let a = 0; a < acc.length; a++) {
-        for (let v = 0; v < values.length; v++) {
+      let nonEmpty;
+      const measure = budget.escaped || budget.rewrote;
+      const preLength = unescapedLength(pre, budget);
+      const valueLengths = [];
+      const nonEmptyLengths = [];
+      outer: for (let a = 0; a < acc.length; a++) {
+        const prefix = acc[a] + pre;
+        const prefixLength = measure ? (accLengths[a] ?? acc[a].length) + preLength : prefix.length;
+        let vs = values;
+        let vLengths = valueLengths;
+        if (dropEmpties && !prefix) {
+          if (!nonEmpty)
+            nonEmpty = values.filter((v) => v);
+          vs = nonEmpty;
+          vLengths = nonEmptyLengths;
+        }
+        for (let v = 0; v < vs.length; v++) {
           if (out.length >= max)
-            return out;
-          const expansion = acc[a] + pre + values[v];
-          if (dropEmpties && !expansion)
-            continue;
-          if (length + expansion.length > maxLength)
-            return out;
-          out.push(expansion);
-          length += expansion.length;
+            break outer;
+          const value = vs[v];
+          const valueLength = measure ? vLengths[v] ??= unescapeBraces(value).length : value.length;
+          const expansionLength = prefixLength + valueLength;
+          if (length + expansionLength > maxLength)
+            break outer;
+          out.push(prefix + value);
+          if (measure)
+            lengths.push(expansionLength);
+          length += expansionLength;
         }
       }
+      budget.remaining -= out.length;
       return out;
     }
-    function expandSequence(body, isAlphaSequence, max, maxLength) {
+    function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
       const n = body.split(/\.\./);
       const N = [];
       if (n[0] === void 0 || n[1] === void 0) {
@@ -23724,9 +23918,14 @@ var require_commonjs2 = __commonJS({
         incr *= -1;
         test = gte;
       }
-      const pad = n.some(isPadded);
+      const pad = isPadded(n[0]) || isPadded(n[1]);
+      const cost = pad ? width : 1;
       let length = 0;
       for (let i = x; test(i, y) && N.length < max; i += incr) {
+        budget.remaining -= cost;
+        if (budget.remaining < 0) {
+          return void 0;
+        }
         let c;
         if (isAlphaSequence) {
           c = String.fromCharCode(i);
@@ -23754,57 +23953,141 @@ var require_commonjs2 = __commonJS({
       }
       return N;
     }
-    function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, isTop) {
+    function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTop) {
+      budget.remaining -= CALL_STEPS;
       if (depth > maxDepth) {
         return [str];
       }
       let acc = [""];
+      let accLengths = [];
       let rewrites = 0;
       let dropEmpties = false;
       let firstGroup = true;
+      let masked = str;
+      let noCommaSet = false;
+      let noRunsPast = false;
+      let pending = "";
       for (; ; ) {
-        const m = (0, balanced_match_1.balanced)("{", "}", str);
+        const m = balancedWithBudget(str, masked, budget);
         if (!m) {
-          return combine(acc, str, [""], max, maxLength, dropEmpties);
+          const tail = pending + str;
+          return combine(acc, accLengths, tail, [""], max, maxLength, dropEmpties, budget);
         }
-        const pre = m.pre;
-        if (/\$$/.test(pre)) {
-          acc = combine(acc, pre + "{" + m.body + "}", [""], max, maxLength, dropEmpties && !m.post.length);
+        if (m.unmatched) {
+          masked = maskUnmatchedOpens(masked, budget);
+        }
+        const pre = pending + m.pre;
+        const literal = () => combine(acc, accLengths, pre + "{" + m.body + "}" + m.post, [""], max, maxLength, dropEmpties, budget);
+        if (/\$$/.test(m.pre)) {
+          pending = "";
+          const lengths2 = [];
+          acc = combine(acc, accLengths, pre + "{" + m.body + "}", [""], max, maxLength, dropEmpties && !m.post.length, budget, lengths2);
+          accLengths = lengths2;
           firstGroup = false;
           if (!m.post.length)
             break;
           str = m.post;
+          masked = masked.slice(m.end + 1);
           continue;
         }
-        const isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-        const isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+        const isNumericSequence = numericSequencePattern.test(m.body);
+        const isAlphaSequence = alphaSequencePattern.test(m.body);
         const isSequence = isNumericSequence || isAlphaSequence;
         const isOptions = m.body.indexOf(",") >= 0;
         if (!isSequence && !isOptions) {
-          if (rewrites < maxRewrites && m.post.match(/,(?!,).*\}/)) {
-            rewrites++;
-            str = m.pre + "{" + m.body + escClose + m.post;
-            isTop = true;
+          const bodyInfo = scanLiteralBody(m.body, maxDepth - depth, budget);
+          if (budget.remaining < 0) {
+            return literal();
+          }
+          if (m.post.length && bodyInfo !== "topLevelSeq") {
+            if (!noCommaSet && rewrites < maxRewrites) {
+              if (commaSetFollows(m.post, budget)) {
+                rewrites++;
+                budget.rewrote = true;
+                str = m.pre + "{" + m.body + escRewrittenClose + m.post;
+                masked = masked.slice(0, m.end) + escRewrittenClose + masked.slice(m.end + 1);
+                isTop = true;
+                continue;
+              }
+              if (budget.remaining < 0) {
+                return literal();
+              }
+              noCommaSet = true;
+            }
+            if (!noRunsPast) {
+              const past = runsPast(m.post, budget);
+              if (budget.remaining < 0) {
+                return literal();
+              }
+              if (past >= 0) {
+                firstGroup = false;
+                pending = pre + "{" + m.body + "}" + m.post.slice(0, past + 1);
+                str = m.post.slice(past + 1);
+                masked = masked.slice(m.end + 1 + past + 1);
+                continue;
+              }
+              noRunsPast = true;
+            }
+          }
+          if (bodyInfo === "nestedSeq") {
+            const inner = expand_(m.body, max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
+            if (budget.remaining < 0) {
+              return literal();
+            }
+            pending = "";
+            firstGroup = false;
+            const lengths2 = [];
+            const next2 = combine(acc, accLengths, pre, inner.map(embrace), max, maxLength, dropEmpties && !m.post.length, budget, lengths2);
+            if (budget.remaining < 0) {
+              return literal();
+            }
+            acc = next2;
+            accLengths = lengths2;
+            if (!m.post.length)
+              break;
+            str = m.post;
+            masked = masked.slice(m.end + 1);
             continue;
           }
-          return combine(acc, pre + "{" + m.body + "}" + m.post, [""], max, maxLength, dropEmpties);
+          firstGroup = false;
+          pending = pre + "{" + m.body + "}";
+          str = m.post;
+          masked = masked.slice(m.end + 1);
+          continue;
         }
+        pending = "";
         if (firstGroup) {
           dropEmpties = isTop && !isSequence;
           firstGroup = false;
         }
         let values;
         if (isSequence) {
-          values = expandSequence(m.body, isAlphaSequence, max, maxLength);
+          values = expandSequence(m.body, isAlphaSequence, max, maxLength, budget);
+          if (!values) {
+            return literal();
+          }
         } else {
-          let n = parseCommaParts(m.body);
+          let n = parseCommaParts(m.body, budget);
+          if (!n) {
+            return literal();
+          }
           if (n.length === 1 && n[0] !== void 0) {
-            n = expand_(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, false).map(embrace);
+            n = expand_(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false).map(embrace);
+            if (budget.remaining < 0) {
+              return literal();
+            }
             if (n.length === 1) {
-              acc = combine(acc, pre + n[0], [""], max, maxLength, dropEmpties && !m.post.length);
+              const lengths2 = [];
+              const next2 = combine(acc, accLengths, pre + n[0], [""], max, maxLength, dropEmpties && !m.post.length, budget, lengths2);
+              if (budget.remaining < 0) {
+                return literal();
+              }
+              acc = next2;
+              accLengths = lengths2;
               if (!m.post.length)
                 break;
               str = m.post;
+              masked = masked.slice(m.end + 1);
               continue;
             }
           }
@@ -23817,23 +24100,34 @@ var require_commonjs2 = __commonJS({
           values = [];
           let valuesLength = 0;
           outer: for (let j = 0; j < n.length; j++) {
-            const expanded = expand_(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, false);
+            const expanded = expand_(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
+            if (budget.remaining < 0) {
+              return literal();
+            }
             for (let k = 0; k < expanded.length; k++) {
               const v = expanded[k];
               if (dropsEmpties && !v)
                 continue;
-              if (values.length >= max || valuesLength + v.length > maxLength) {
+              const vLength = unescapedLength(v, budget);
+              if (values.length >= max || valuesLength + vLength > maxLength) {
                 break outer;
               }
               values.push(v);
-              valuesLength += v.length;
+              valuesLength += vLength;
             }
           }
         }
-        acc = combine(acc, pre, values, max, maxLength, dropEmpties && !m.post.length);
+        const lengths = [];
+        const next = combine(acc, accLengths, pre, values, max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+        if (budget.remaining < 0) {
+          return literal();
+        }
+        acc = next;
+        accLengths = lengths;
         if (!m.post.length)
           break;
         str = m.post;
+        masked = masked.slice(m.end + 1);
       }
       return acc;
     }
